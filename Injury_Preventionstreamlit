@@ -1,0 +1,284 @@
+# app.py
+# Streamlit Injury Risk Model for Runners/Coaches
+# Run: streamlit run app.py
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+
+st.set_page_config(page_title="Runner Injury Risk Model", layout="wide")
+
+# -----------------------------
+# Helpers
+# -----------------------------
+def week_monday(d: pd.Timestamp) -> pd.Timestamp:
+    # Week starts Monday
+    return (d - pd.to_timedelta(d.weekday(), unit="D")).normalize()
+
+def ewma_capacity(load_series, alpha, guard):
+    cap = []
+    prev = None
+    for v in load_series:
+        if pd.isna(v):
+            cap.append(np.nan)
+            continue
+        if prev is None:
+            prev = max(guard, v)
+        else:
+            prev = max(guard, alpha * v + (1 - alpha) * prev)
+        cap.append(prev)
+    return pd.Series(cap, index=load_series.index, dtype=float)
+
+def color_risk(val):
+    if pd.isna(val):
+        return ""
+    # green (low) → yellow → red (high)
+    if val < 0.8:   return "background-color:#e8f5e9"
+    if val < 1.1:   return "background-color:#fffde7"
+    return "background-color:#ffebee"
+
+# -----------------------------
+# Sidebar Parameters
+# -----------------------------
+st.sidebar.header("Parameters")
+alpha = st.sidebar.slider("Alpha (EWMA Capacity)", 0.05, 0.9, 0.40, 0.01,
+                          help="Higher = Capacity reacts faster (shorter memory).")
+cap_guard = st.sidebar.number_input("Capacity Guard (sRPE floor)", min_value=0, value=300, step=10)
+
+spike_weight = st.sidebar.slider("Spike Base Weight", 0.0, 1.0, 0.50, 0.01)
+spike_cap = st.sidebar.slider("Spike Cap", 1.0, 3.0, 1.50, 0.05)
+hi_prop_weight = st.sidebar.slider("HI Proportion Weight", 0.0, 1.0, 0.30, 0.01,
+                                   help="Amplifies spike when week has high share of HI work.")
+
+k_rec = st.sidebar.slider("Modifier k_Recovery (↑ risk as recovery ↓)", 0.0, 1.0, 0.50, 0.01)
+k_ex = st.sidebar.slider("Modifier k_Exertion (↑ risk as exertion ↑)", 0.0, 1.0, 0.30, 0.01)
+k_succ = st.sidebar.slider("Modifier k_Success (↑ risk as success ↓)", 0.0, 1.0, 0.20, 0.01)
+k_hiperkm = st.sidebar.slider("Modifier k_HI per KM", 0.0, 0.1, 0.02, 0.001)
+k_strength = st.sidebar.slider("Modifier k_Strength", -0.2, 0.2, 0.03, 0.005)
+k_alt = st.sidebar.slider("Modifier k_Alt Training (hrs)", -0.2, 0.2, -0.02, 0.005)
+
+st.sidebar.caption("Tip: tune these to fit your team and injury history.")
+
+# -----------------------------
+# Seed / Load Data
+# -----------------------------
+DEFAULT_COLUMNS = [
+    "Date","Session Type","Duration (min)","Distance (km)","RPE (1-10)",
+    "Perceived Recovery (0-1)","Perceived Exertion (0-1)","Perceived Training Success (0-1)",
+    "Z1 min","Z2 min","Z3 min","Z4 min","Z5 min",
+    "T1/T2 Distance (km)","Sprint Distance (km)",
+    "Strength Sessions (count)","Alternative Training (hrs)",
+    "Terrain","Shoes","Notes"
+]
+
+session_types = ["Easy","Long","Tempo","Intervals","Hills","Race","Recovery","Cross-Train"]
+terrains = ["Track","Road","Grass","Trail","Treadmill"]
+shoes = ["Spikes","Plated Racer","Daily Trainer","Max Cushion","Trail Shoe"]
+
+def example_df():
+    today = pd.Timestamp("2025-09-10")
+    rows = [
+        [today - pd.Timedelta(days=9), "Long", 90, 24.0, 4, 0.8, 0.3, 0.9, 60,20,10,0,0, 0.0, 0.0, 0, 0.0, "Road","Daily Trainer",""],
+        [today - pd.Timedelta(days=7), "Easy", 50, 12.0, 3, 0.9, 0.2, 0.9, 40,10,0,0,0, 0.0, 0.0, 0, 0.0, "Road","Daily Trainer",""],
+        [today - pd.Timedelta(days=6), "Tempo", 40, 10.0, 7, 0.6, 0.7, 0.8, 5,10,10,10,5, 3.0, 0.2, 0, 0.0, "Road","Plated Racer",""],
+        [today - pd.Timedelta(days=4), "Intervals", 55, 11.0, 8, 0.5, 0.8, 0.8, 0,5,10,20,10, 4.0, 0.4, 0, 0.0, "Track","Spikes",""],
+        [today - pd.Timedelta(days=2), "Easy", 45, 10.0, 3, 0.9, 0.2, 0.9, 35,10,0,0,0, 0.0, 0.0, 0, 0.0, "Road","Daily Trainer",""],
+        [today - pd.Timedelta(days=1), "Hills", 50, 9.0, 6, 0.7, 0.6, 0.8, 10,10,10,10,10, 1.0, 0.1, 0, 0.0, "Trail","Trail Shoe",""],
+        [today, "Race", 8, 3.2, 10, 0.4, 0.95, 0.9, 0,0,0,0,8, 2.5, 0.3, 0, 0.0, "Track","Spikes",""]
+    ]
+    df = pd.DataFrame(rows, columns=DEFAULT_COLUMNS)
+    return df
+
+if "sessions" not in st.session_state:
+    st.session_state.sessions = example_df()
+
+# Upload / Download
+c1, c2, c3 = st.columns([1,1,2])
+with c1:
+    uploaded = st.file_uploader("Upload Sessions CSV", type=["csv"])
+    if uploaded is not None:
+        try:
+            df_up = pd.read_csv(uploaded, parse_dates=["Date"])
+            # ensure all columns exist
+            for c in DEFAULT_COLUMNS:
+                if c not in df_up.columns:
+                    df_up[c] = np.nan
+            st.session_state.sessions = df_up[DEFAULT_COLUMNS].copy()
+            st.success("Sessions loaded.")
+        except Exception as e:
+            st.error(f"Could not read CSV: {e}")
+
+with c2:
+    csv = st.session_state.sessions.to_csv(index=False).encode("utf-8")
+    st.download_button("Download Sessions CSV", data=csv, file_name="sessions.csv", mime="text/csv")
+
+with c3:
+    if st.button("Add Empty Row"):
+        st.session_state.sessions.loc[len(st.session_state.sessions)] = [np.nan]*len(DEFAULT_COLUMNS)
+
+# -----------------------------
+# Data Editor
+# -----------------------------
+st.markdown("### Sessions (enter or edit below)")
+edited = st.data_editor(
+    st.session_state.sessions,
+    num_rows="dynamic",
+    use_container_width=True,
+    column_config={
+        "Date": st.column_config.DateColumn("Date"),
+        "Session Type": st.column_config.SelectboxColumn("Session Type", options=session_types),
+        "Terrain": st.column_config.SelectboxColumn("Terrain", options=terrains),
+        "Shoes": st.column_config.SelectboxColumn("Shoes", options=shoes),
+        "Notes": st.column_config.TextColumn("Notes", width="large"),
+    }
+)
+st.session_state.sessions = edited
+
+# -----------------------------
+# Compute Weekly Aggregates
+# -----------------------------
+df = st.session_state.sessions.copy()
+# Clean types
+df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+numeric_cols = [c for c in df.columns if c not in ["Date","Session Type","Terrain","Shoes","Notes"]]
+for c in numeric_cols:
+    df[c] = pd.to_numeric(df[c], errors="coerce")
+
+df = df.dropna(subset=["Date"]).sort_values("Date")
+if df.empty:
+    st.info("Add some sessions to see weekly risk.")
+    st.stop()
+
+# Week start/end
+df["Week Start (Mon)"] = df["Date"].apply(week_monday)
+df["Week End (Sun)"] = df["Week Start (Mon)"] + pd.Timedelta(days=6)
+
+# Weekly sRPE Load
+df["sRPE"] = df["Duration (min)"] * df["RPE (1-10)"]
+
+# High-Intensity distance approximation (Z5 min → km) + T1/T2 + Sprint
+df["HI_km"] = (df["Z5 min"] / 6.0).fillna(0) + df["T1/T2 Distance (km)"].fillna(0) + df["Sprint Distance (km)"].fillna(0)
+
+agg_map = {
+    "sRPE": "sum",
+    "Distance (km)": "sum",
+    "HI_km": "sum",
+    "Perceived Recovery (0-1)": "mean",
+    "Perceived Exertion (0-1)": "mean",
+    "Perceived Training Success (0-1)": "mean",
+    "Strength Sessions (count)": "sum",
+    "Alternative Training (hrs)": "sum",
+    "Duration (min)": "sum"  # not displayed, but useful if you want later
+}
+weekly = df.groupby(["Week Start (Mon)","Week End (Sun)"]).agg(agg_map).reset_index()
+
+# Max single-run distance
+max_run = df.groupby(["Week Start (Mon)","Week End (Sun)"])["Distance (km)"].max().reset_index(name="Max Single-Run Distance (km)")
+weekly = weekly.merge(max_run, on=["Week Start (Mon)","Week End (Sun)"], how="left")
+
+# Rename for clarity
+weekly = weekly.rename(columns={
+    "sRPE":"Weekly Load (sRPE)",
+    "Distance (km)":"Weekly Distance (km)",
+    "HI_km":"High-Intensity Distance (km)",
+    "Perceived Recovery (0-1)":"Avg Recovery (0-1)",
+    "Perceived Exertion (0-1)":"Avg Exertion (0-1)",
+    "Perceived Training Success (0-1)":"Avg Training Success (0-1)",
+    "Strength Sessions (count)":"Strength Sessions (count)",
+    "Alternative Training (hrs)":"Alt Training (hrs)"
+}).sort_values("Week Start (Mon)")
+
+# Capacity (EWMA), Load/Capacity
+weekly["Capacity (EWMA sRPE)"] = ewma_capacity(weekly["Weekly Load (sRPE)"].astype(float), alpha, cap_guard)
+weekly["Load/Capacity"] = np.where(weekly["Capacity (EWMA sRPE)"] > 0,
+                                   weekly["Weekly Load (sRPE)"] / weekly["Capacity (EWMA sRPE)"],
+                                   np.nan)
+
+# Spike ratios based on distance
+weekly["Weekly Distance (km) Prev1"] = weekly["Weekly Distance (km)"].shift(1)
+weekly["Weekly Distance (km) Prev2"] = weekly["Weekly Distance (km)"].shift(2)
+weekly["Spike Ratio (W0/W1)"] = weekly["Weekly Distance (km)"] / weekly["Weekly Distance (km) Prev1"]
+weekly["Spike Ratio (W0/W2)"] = weekly["Weekly Distance (km)"] / weekly["Weekly Distance (km) Prev2"]
+
+# Spike Multiplier
+hi_prop = (weekly["High-Intensity Distance (km)"] / weekly["Weekly Distance (km)"]).replace([np.inf, -np.inf], np.nan)
+spike_excess = np.maximum(0, np.nanmax(
+    np.vstack([
+        (weekly["Spike Ratio (W0/W1)"] - 1).to_numpy(),
+        (weekly["Spike Ratio (W0/W2)"] - 1).to_numpy()
+    ]),
+    axis=0
+))
+spike_mult = 1 + spike_weight * spike_excess * (1 + hi_prop_weight * hi_prop.fillna(0))
+weekly["Spike Multiplier"] = np.minimum(spike_cap, spike_mult)
+
+# Modifiers Multiplier
+weekly["Modifiers Multiplier"] = (
+    (1 + k_rec * (1 - weekly["Avg Recovery (0-1)"].fillna(0))) *
+    (1 + k_ex * weekly["Avg Exertion (0-1)"].fillna(0)) *
+    (1 + k_succ * (1 - weekly["Avg Training Success (0-1)"].fillna(0))) *
+    (1 + k_hiperkm * (weekly["High-Intensity Distance (km)"].fillna(0) / weekly["Weekly Distance (km)"].replace(0, np.nan)).fillna(0)) *
+    (1 + k_strength * weekly["Strength Sessions (count)"].fillna(0)) *
+    (1 + k_alt * weekly["Alt Training (hrs)"].fillna(0))
+)
+
+# Overall Risk
+weekly["Overall Risk Score"] = weekly["Load/Capacity"] * weekly["Modifiers Multiplier"] * weekly["Spike Multiplier"]
+
+# Display
+st.markdown("### Weekly Summary & Risk")
+display_cols = [
+    "Week Start (Mon)","Week End (Sun)",
+    "Weekly Load (sRPE)","Weekly Distance (km)","High-Intensity Distance (km)",
+    "Avg Recovery (0-1)","Avg Exertion (0-1)","Avg Training Success (0-1)",
+    "Strength Sessions (count)","Alt Training (hrs)","Max Single-Run Distance (km)",
+    "Capacity (EWMA sRPE)","Load/Capacity",
+    "Spike Ratio (W0/W1)","Spike Ratio (W0/W2)","Spike Multiplier",
+    "Modifiers Multiplier","Overall Risk Score"
+]
+
+styled = weekly[display_cols].style.format({
+    "Weekly Load (sRPE)":"{:.1f}",
+    "Weekly Distance (km)":"{:.1f}",
+    "High-Intensity Distance (km)":"{:.2f}",
+    "Avg Recovery (0-1)":"{:.2f}",
+    "Avg Exertion (0-1)":"{:.2f}",
+    "Avg Training Success (0-1)":"{:.2f}",
+    "Strength Sessions (count)":"{:.0f}",
+    "Alt Training (hrs)":"{:.2f}",
+    "Max Single-Run Distance (km)":"{:.1f}",
+    "Capacity (EWMA sRPE)":"{:.1f}",
+    "Load/Capacity":"{:.2f}",
+    "Spike Ratio (W0/W1)":"{:.2f}",
+    "Spike Ratio (W0/W2)":"{:.2f}",
+    "Spike Multiplier":"{:.2f}",
+    "Modifiers Multiplier":"{:.2f}",
+    "Overall Risk Score":"{:.2f}"
+}).applymap(color_risk, subset=["Overall Risk Score"])
+
+st.dataframe(styled, use_container_width=True, hide_index=True)
+
+# Charts
+st.markdown("### Trends")
+c1, c2, c3 = st.columns(3)
+with c1:
+    st.line_chart(data=weekly.set_index("Week Start (Mon)")[["Weekly Load (sRPE)","Capacity (EWMA sRPE)"]])
+with c2:
+    st.line_chart(data=weekly.set_index("Week Start (Mon)")[["Overall Risk Score"]])
+with c3:
+    st.line_chart(data=weekly.set_index("Week Start (Mon)")[["Spike Ratio (W0/W1)","Spike Ratio (W0/W2)"]])
+
+# Download weekly results
+st.download_button(
+    "Download Weekly Risk CSV",
+    data=weekly[display_cols].to_csv(index=False).encode("utf-8"),
+    file_name="weekly_risk.csv",
+    mime="text/csv"
+)
+
+st.caption(
+    "Notes: Load = Σ(Duration×RPE). Capacity = EWMA of weekly sRPE. "
+    "Spike uses W0/W1 and W0/W2 distance ratios with HI proportion amplification. "
+    "Modifiers combine recovery, exertion, success, HI share, strength, and alt-training."
+)
